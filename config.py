@@ -62,12 +62,11 @@ DEFAULT_FEATURES = {
     "capture_audio_device_name": "",   # the capture card's USB audio device name (MEDIA class in .capdevices) — what plain .capreset restarts
     "worldcup_tracker": False,          # World Cup auto-stream scheduler + live scores — OFF by default
     "epl_tracker": True,               # EPL auto-stream scheduler + live scores — OFF by default
-    "epl_target_channel_id": 0,         # 0/unset = falls back to target_channel_id
-    "stb_ir_control": False,            # Arduino Uno + IR bridge for NetTV box power — OFF by default
-    "stb_adb_control": True,           # ADB-over-wifi control for Android-TV STBs (preferred when available) — OFF by default
-    "epl_control_stb_power": True,     # if True, EPL auto-sequences also power the STB on/off (ADB preferred over IR if both enabled)
+    "epl_target_channel_id": 0,         # 0/unset = target_channel_id if in the stream's server, else that server's general
+    "stb_adb_control": True,           # ADB-over-wifi control for Android-TV STBs — OFF by default
+    "epl_control_stb_power": True,     # if True, EPL auto-sequences also power the STB on/off (needs stb_adb_control)
     "epl_stream_guard": True,          # watchdog that keeps the NetTV/Discord EPL stream alive + .chvote channel voting
-    "epl_stream_voice_channel_id": 1514648474799575162,  # VC the stream account streams into / where voters must be
+    "epl_stream_voice_channel_id": 1514648474799575162,  # VC the stream account streams into; its server is the only one with stream/PC commands (.streamserver)
     "epl_stream_account_id": 765577654438330429,         # the Discord account that streams the NetTV camera feed
     "epl_guard_interval_seconds": 45,  # how often the watchdog checks while the stream is live
     "epl_channel_vote_seconds": 120,    # how long a .chvote stays open

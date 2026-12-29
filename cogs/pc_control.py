@@ -29,14 +29,10 @@ from discord.ext import commands
 
 from bot_instance import bot
 from config import FEATURES
+from core import store
 from core.features import require_feature
 from core.mention_safety import neutralize_mentions
 from core.permissions import is_admin_user
-
-try:
-    import serial as _pyserial  # pip install pyserial
-except ImportError:
-    _pyserial = None
 
 FEATURE = "pc_control"
 
@@ -780,149 +776,12 @@ async def capture_devices_cmd(ctx: commands.Context):
     await ctx.reply(f"🎛️ **Camera / audio devices:**\n```\n{out}\n```\nCurrent `capture_device_name`: `{cur}`")
 
 
-# ── NetTV set-top box power control via Arduino Uno + IR ────────────────────
-# The Arduino runs ir_bridge.ino, listens on Serial for text commands, and
-# fires the matching learned IR code at the box. This is a direct serial
-# link (not the HTTP polling the AHK bridge uses) — the Uno is plugged
-# straight into this laptop over USB.
-#
-# GATED SEPARATELY from "pc_control": controlled by the "stb_ir_control"
-# feature toggle (default: false), since it needs its own hardware
-# (Arduino Uno + IR receiver/emitter) that not every setup will have.
-#
-# Setup: flash ir_capture.ino once to learn your remote's codes, paste
-# them into ir_bridge.ino, flash that permanently, then set
-# ARDUINO_IR_PORT=COM<n> in your .env to match the Uno's COM port
-# (Device Manager -> Ports (COM & LPT) will show it).
-
-FEATURE_STB = "stb_ir_control"
-ARDUINO_IR_PORT = os.getenv("ARDUINO_IR_PORT", "COM5")
-ARDUINO_IR_BAUD = 115200
-
-_arduino_ser = None   # serial.Serial instance, opened once at startup
-
-
-def start_arduino_bridge():
-    """Open the serial connection to the Arduino. Called once from
-    cogs/events.py's on_ready if features.json -> stb_ir_control = true.
-    Safe to call even if the Arduino isn't plugged in yet — commands will
-    just report a clear connection error instead of the bot crashing."""
-    global _arduino_ser
-    if _pyserial is None:
-        print("⚠️  stb_ir_control: pyserial not installed (`pip install pyserial`) — Arduino IR bridge disabled.")
-        return
-    try:
-        _arduino_ser = _pyserial.Serial(ARDUINO_IR_PORT, ARDUINO_IR_BAUD, timeout=3)
-        time.sleep(2)  # the Uno resets when the serial port opens — give the sketch time to boot
-        print(f"✅ Arduino IR bridge connected on {ARDUINO_IR_PORT}")
-    except Exception as e:
-        print(f"⚠️  Could not open Arduino IR bridge on {ARDUINO_IR_PORT}: {e}. "
-              f"Check the port in Device Manager and set ARDUINO_IR_PORT in .env if it's different.")
-        _arduino_ser = None
-
-
-def _send_ir_command_sync(cmd: str) -> tuple[bool, str]:
-    if _arduino_ser is None:
-        return False, f"Arduino IR bridge not connected (port {ARDUINO_IR_PORT}). Is the Uno plugged in?"
-    try:
-        _arduino_ser.reset_input_buffer()
-        _arduino_ser.write((cmd.strip() + "\n").encode("utf-8"))
-        line = _arduino_ser.readline().decode("utf-8", errors="replace").strip()
-        if not line:
-            return False, "No response from Arduino (timed out) — check it's running ir_bridge.ino."
-        if line.startswith("OK"):
-            return True, line
-        return False, line
-    except Exception as e:
-        return False, str(e)
-
-
-async def _send_ir_command(cmd: str) -> tuple[bool, str]:
-    """Send one command (PING / POWER_ON / POWER_OFF / POWER_TOGGLE) to the
-    Arduino and wait for its reply. Runs the blocking pyserial call in an
-    executor so it doesn't block the bot's event loop."""
-    return await asyncio.get_event_loop().run_in_executor(None, _send_ir_command_sync, cmd)
-
-
-@require_feature(FEATURE_STB)
-@bot.command(name="stbon")
-async def stb_on(ctx: commands.Context):
-    """Turn the NetTV box on via IR (Arduino bridge). (Admins only)
-    Falls back to the toggle code if your remote doesn't have a distinct
-    Power On button — see ir_bridge.ino."""
-    if not _pc_admin_check(ctx):
-        await ctx.reply("❌ You need Administrator permission to use this command.")
-        return
-    ok, msg = await _send_ir_command("POWER_ON")
-    if not ok and "NOT_CONFIGURED" in msg:
-        ok, msg = await _send_ir_command("POWER_TOGGLE")
-        if ok:
-            await ctx.reply("📺 **Power toggled** (no dedicated Power On code configured — used the toggle instead, so double-check it actually turned ON, not off).")
-            return
-    if ok:
-        await ctx.reply("📺 **NetTV box powered on!**")
-    else:
-        await ctx.reply(f"❌ {msg}")
-
-
-@require_feature(FEATURE_STB)
-@bot.command(name="stboff")
-async def stb_off(ctx: commands.Context):
-    """Turn the NetTV box off via IR (Arduino bridge). (Admins only)
-    Falls back to the toggle code if your remote doesn't have a distinct
-    Power Off button — see ir_bridge.ino."""
-    if not _pc_admin_check(ctx):
-        await ctx.reply("❌ You need Administrator permission to use this command.")
-        return
-    ok, msg = await _send_ir_command("POWER_OFF")
-    if not ok and "NOT_CONFIGURED" in msg:
-        ok, msg = await _send_ir_command("POWER_TOGGLE")
-        if ok:
-            await ctx.reply("📺 **Power toggled** (no dedicated Power Off code configured — used the toggle instead, so double-check it actually turned OFF, not on).")
-            return
-    if ok:
-        await ctx.reply("📺 **NetTV box powered off!**")
-    else:
-        await ctx.reply(f"❌ {msg}")
-
-
-@require_feature(FEATURE_STB)
-@bot.command(name="stbtoggle")
-async def stb_toggle(ctx: commands.Context):
-    """Toggle the NetTV box's power directly via IR (Arduino bridge). (Admins only)"""
-    if not _pc_admin_check(ctx):
-        await ctx.reply("❌ You need Administrator permission to use this command.")
-        return
-    ok, msg = await _send_ir_command("POWER_TOGGLE")
-    if ok:
-        await ctx.reply("📺 **Power toggled!**")
-    else:
-        await ctx.reply(f"❌ {msg}")
-
-
-@require_feature(FEATURE_STB)
-@bot.command(name="stbtest")
-async def stb_test(ctx: commands.Context):
-    """Diagnose the Arduino IR bridge connection. (Admins only)"""
-    if not _pc_admin_check(ctx):
-        await ctx.reply("❌ You need Administrator permission to use this command.")
-        return
-    ok, msg = await _send_ir_command("PING")
-    if ok:
-        await ctx.reply(f"✅ Arduino IR bridge is alive on `{ARDUINO_IR_PORT}`: `{msg}`\n"
-                         f"Try `.stbon` / `.stboff` / `.stbtoggle` to test the actual IR send.")
-    else:
-        await ctx.reply(f"❌ {msg}")
-
-
 # ── NetTV/Streamz box control via ADB (wifi) ────────────────────────────────
 # Some Android-TV-based set-top boxes (e.g. the newer Streamz+ NetTV units)
-# expose a real Developer Options menu with USB/network debugging, unlike
-# the earlier NetTV box which had none at all. Where available, this is
-# strictly better than the Arduino+IR route above: full remote control over
-# wifi, no extra hardware — and unlike an IR remote's single toggle button,
-# Android exposes DISTINCT wake/sleep keyevents, so .stbadbon/.stbadboff are
-# not ambiguous the way a toggle-only IR power button can be.
+# expose a real Developer Options menu with USB/network debugging, which
+# gives full remote control over wifi with no extra hardware. Android has
+# DISTINCT wake/sleep keyevents, so .stbadbon/.stbadboff are not ambiguous
+# the way a single power toggle is.
 #
 # GATED SEPARATELY: "stb_adb_control" feature toggle (default: false).
 #
@@ -944,7 +803,7 @@ ADB_TARGET = f"{ADB_HOST}:{ADB_PORT}" if ADB_HOST else ""
 
 # Keyevent names the simple nav/volume commands below send. Wake/sleep are
 # the two that matter most for the auto-scheduler — real distinct Android
-# keyevents, not a single ambiguous toggle like the IR remote's power button.
+# keyevents, not a single ambiguous toggle.
 _ADB_KEYEVENTS = {
     "home": "KEYCODE_HOME",
     "back": "KEYCODE_BACK",
@@ -977,24 +836,82 @@ def stb_default_channel() -> str:
 # Live state: the channel number the bot last tuned the box to. Read by
 # cogs/epl_stream_guard.py (watchdog + channel vote) as the "expected"
 # channel. None = the bot hasn't tuned anything this session.
-STB_STATE: dict = {"channel": None}
+# "needs_tune" = a start sequence couldn't reach the box, so the guard should
+# tune the channel as soon as ADB works again.
+STB_STATE: dict = {"channel": None, "needs_tune": False}
+_saved_stb = store.get("stb", {})
+if store.is_recent(_saved_stb.get("saved_at"), 12):     # older than that is another day's stream
+    STB_STATE.update({k: _saved_stb.get(k) for k in STB_STATE})
 
 
-def connect_adb() -> tuple[bool, str]:
-    """Run `adb connect <host:port>` once. Called from cogs/events.py's
+def set_stb_state(**changes) -> None:
+    """Change STB_STATE and save it, so a restart mid-match keeps the channel."""
+    STB_STATE.update(changes)
+    store.put("stb", {**STB_STATE, "saved_at": store.now_iso()})
+
+
+ADB_UNAUTHORIZED_MSG = (
+    "the NetTV box hasn't approved this PC for debugging. Turn the TV on, run `.stbconnect`, then on the "
+    "\"Allow debugging?\" popup tick **Always allow from this computer** and press OK."
+)
+ADB_REPROMPT_SECONDS = 300      # min gap between automatic re-prompts, so we don't close a popup someone is answering
+_adb_last_prompt: float | None = None
+
+
+def _adb_state() -> str:
+    """"device" = connected and approved, "unauthorized" = the box is
+    rejecting this PC's key, anything else = offline / not connected."""
+    result = subprocess.run(
+        ["adb", "-s", ADB_TARGET, "get-state"],
+        capture_output=True, text=True, timeout=5,
+        encoding="utf-8", errors="replace",
+    )
+    out = ((result.stdout or "") + (result.stderr or "")).strip().lower()
+    if result.returncode == 0 and out.splitlines()[-1:] == ["device"]:
+        return "device"
+    return "unauthorized" if "unauthorized" in out else (out or "unknown")
+
+
+def connect_adb(reprompt: bool = False) -> tuple[bool, str]:
+    """Run `adb connect <host:port>` and check the box really accepts
+    commands (adb says "already connected" even when unauthorized).
+    If unauthorized, drops the connection and reconnects so the TV shows the
+    "Allow debugging?" popup again: always with reprompt=True, otherwise at
+    most every ADB_REPROMPT_SECONDS. Called from cogs/events.py's
     on_ready if features.json -> stb_adb_control = true. Safe to call even
     if the box is offline or `adb` isn't installed — just reports a clear
     error rather than crashing the bot."""
+    global _adb_last_prompt
     if not ADB_HOST:
         return False, "STB_ADB_HOST not set in .env."
-    try:
+
+    def _connect() -> tuple[str, str]:
         result = subprocess.run(
             ["adb", "connect", ADB_TARGET],
             capture_output=True, text=True, timeout=10,
         )
         out = ((result.stdout or "") + (result.stderr or "")).strip()
-        ok = "connected" in out.lower() and "unable" not in out.lower() and "refused" not in out.lower()
-        return ok, out
+        state = _adb_state()
+        for _ in range(3):                  # the handshake can take a moment
+            if state in ("device", "unauthorized") or "connected" not in out.lower():
+                break
+            time.sleep(1)
+            state = _adb_state()
+        return state, out
+
+    try:
+        state, out = _connect()
+        if state == "unauthorized":
+            now = time.monotonic()
+            if reprompt or _adb_last_prompt is None or now - _adb_last_prompt >= ADB_REPROMPT_SECONDS:
+                _adb_last_prompt = now
+                subprocess.run(["adb", "disconnect", ADB_TARGET], capture_output=True, timeout=10)
+                state, out = _connect()
+        if state == "device":
+            return True, out
+        if state == "unauthorized":
+            return False, ADB_UNAUTHORIZED_MSG
+        return False, out if "connected" not in out.lower() else f"{out} (but not ready: {state})"
     except FileNotFoundError:
         return False, "`adb` not found on PATH. Install Android platform-tools on this machine."
     except Exception as e:
@@ -1023,6 +940,8 @@ def _run_adb_sync(args: list[str]) -> tuple[bool, str]:
             connect_adb()
             result = _once()
             out = ((result.stdout or "") + (result.stderr or "")).strip()
+        if result.returncode != 0 and "device unauthorized" in out.lower():
+            return False, ADB_UNAUTHORIZED_MSG
         return result.returncode == 0, out
     except FileNotFoundError:
         return False, "`adb` not found on PATH. Install Android platform-tools on this machine."
@@ -1047,6 +966,12 @@ async def adb_shell(*args: str) -> tuple[bool, str]:
     return await asyncio.get_event_loop().run_in_executor(
         None, _run_adb_sync, ["shell", *args]
     )
+
+
+async def stb_adb_ready() -> tuple[bool, str]:
+    """(True, "") if the box accepts ADB commands, else (False, why)."""
+    ok, out = await adb_shell("echo", "ok")
+    return ok, "" if ok else out
 
 
 async def stb_power_state() -> bool | None:
@@ -1117,6 +1042,10 @@ async def stb_tune_channel(number: str, verify: bool = True) -> tuple[bool, str]
     number = str(number).strip()
     if not number.isdigit():
         return False, f"Not a channel number: {number!r}"
+    ready, why = await stb_adb_ready()
+    if not ready:                           # an unreadable banner would otherwise look like success
+        return False, why
+    set_stb_state(needs_tune=False)
     codes = " ".join(f"KEYCODE_{d}" for d in number)
     note = ""
     for attempt in range(2):
@@ -1139,9 +1068,9 @@ async def stb_tune_channel(number: str, verify: bool = True) -> tuple[bool, str]
         note = "sent (banner not readable — unverified)"
         break
     else:
-        STB_STATE["channel"] = number
+        set_stb_state(channel=number)
         return False, f"typed {number} twice but the box shows {note.split('showed ')[-1]}"
-    STB_STATE["channel"] = number
+    set_stb_state(channel=number)
     return True, note
 
 
@@ -1168,9 +1097,9 @@ async def stb_connect_cmd(ctx: commands.Context):
     if not ADB_HOST:
         await ctx.reply("❌ `STB_ADB_HOST` not set in `.env`. Add `STB_ADB_HOST=<box-ip>` (and restart the bot) and try again.")
         return
-    ok, out = await asyncio.get_event_loop().run_in_executor(None, connect_adb)
+    ok, out = await asyncio.get_event_loop().run_in_executor(None, connect_adb, True)
     emoji = "✅" if ok else "❌"
-    await ctx.reply(f"{emoji} `adb connect {ADB_TARGET}` → `{out[:300] or '(no output)'}`")
+    await ctx.reply(f"{emoji} `adb connect {ADB_TARGET}` → {out[:300] or '(no output)'}")
 
 
 @require_feature(FEATURE_ADB)
@@ -1203,9 +1132,9 @@ async def stb_adb_test(ctx: commands.Context):
     if not ADB_HOST:
         await ctx.reply("❌ `STB_ADB_HOST` not set in `.env`. Add `STB_ADB_HOST=<box-ip>` (and restart the bot) and try again.")
         return
-    ok, out = await asyncio.get_event_loop().run_in_executor(None, connect_adb)
+    ok, out = await asyncio.get_event_loop().run_in_executor(None, connect_adb, True)
     emoji = "✅" if ok else "❌"
-    await ctx.reply(f"{emoji} `adb connect {ADB_TARGET}` → `{out[:300] or '(no output)'}`\n"
+    await ctx.reply(f"{emoji} `adb connect {ADB_TARGET}` → {out[:300] or '(no output)'}\n"
                      f"Try `.stbadbon` / `.stbhome` to test an actual command.")
 
 
@@ -1407,6 +1336,13 @@ async def stb_full_start_sequence(channel_number: str | None = None) -> list[tup
     # start playing) before typing the channel — digits pressed on the home
     # screen or during boot get lost.
     ok, msg = await stb_wait_for_live_tv()
+    ready, why = await stb_adb_ready()
+    if not ready:
+        set_stb_state(needs_tune=True)      # epl_stream_guard tunes it once ADB is back
+        if results[0][2] != why:            # don't repeat the same reason twice
+            results.append(("box control", False, why))
+        results.append(("live tv + channel", False, "skipped, no control of the box"))
+        return results
     results.append(("live tv", ok, msg))
 
     ch = (channel_number or stb_default_channel()).strip()

@@ -122,6 +122,9 @@ logs/
 
 # Bot specific files (optional - uncomment if you want to ignore)
 bot_data.json
+guild_settings.json
+bot_state.json*
+giveaways.json
 # *.json
 # YouTube cookies for the music cog (never commit these)
 cookies.txt

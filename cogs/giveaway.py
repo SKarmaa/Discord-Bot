@@ -30,6 +30,11 @@ from core.state import active_giveaways
 FEATURE = "giveaways"
 
 
+def _guild_giveaways(guild_id: int) -> dict[int, dict]:
+    """Active giveaways of one server."""
+    return {mid: g for mid, g in active_giveaways.items() if g["guild_id"] == guild_id}
+
+
 def save_giveaways():
     """Persist active giveaways to disk so they survive restarts."""
     serialisable = {}
@@ -222,6 +227,7 @@ async def giveaway_timer(message_id: int, seconds: float):
 
 
 @bot.tree.command(name="giveaway", description="Start a giveaway (Moderators only)")
+@app_commands.guild_only()
 @app_commands.describe(
     prize="What you're giving away",
     duration="How long to run (e.g. 10m, 2h, 1d). Use 0 for manual end with /giveaway-end",
@@ -235,8 +241,9 @@ async def giveaway_command(interaction: discord.Interaction, prize: str, duratio
         )
         return
 
-    if active_giveaways:
-        existing = next(iter(active_giveaways.values()))
+    running = _guild_giveaways(interaction.guild.id)
+    if running:
+        existing = next(iter(running.values()))
         await interaction.response.send_message(
             f"❌ There's already an active giveaway for **{neutralize_mentions(existing['prize'])}**!\n"
             f"End it first with `/giveaway-end` before starting a new one.",
@@ -304,6 +311,7 @@ async def giveaway_command(interaction: discord.Interaction, prize: str, duratio
 
 
 @bot.tree.command(name="giveaway-end", description="Force-end the active giveaway and pick winners now (Moderators only)")
+@app_commands.guild_only()
 @app_commands.describe(message_id="The message ID of the giveaway to end")
 @require_feature(FEATURE)
 async def giveaway_end_command(interaction: discord.Interaction, message_id: str):
@@ -315,7 +323,7 @@ async def giveaway_end_command(interaction: discord.Interaction, message_id: str
     except ValueError:
         await interaction.response.send_message("❌ Invalid message ID.", ephemeral=True)
         return
-    if mid not in active_giveaways:
+    if mid not in _guild_giveaways(interaction.guild.id):
         await interaction.response.send_message(
             "❌ No active giveaway found with that message ID.\n"
             "Make sure you copied the correct message ID from the giveaway post.",
@@ -330,6 +338,7 @@ async def giveaway_end_command(interaction: discord.Interaction, message_id: str
 
 
 @bot.tree.command(name="giveaway-reroll", description="Reroll a winner for a recently ended giveaway (Moderators only)")
+@app_commands.guild_only()
 @app_commands.describe(message_id="The message ID of the ended giveaway")
 @require_feature(FEATURE)
 async def giveaway_reroll_command(interaction: discord.Interaction, message_id: str):
@@ -363,13 +372,15 @@ async def giveaway_reroll_command(interaction: discord.Interaction, message_id: 
 
 
 @bot.tree.command(name="giveaway-list", description="Show the currently active giveaway")
+@app_commands.guild_only()
 @require_feature(FEATURE)
 async def giveaway_list_command(interaction: discord.Interaction):
-    if not active_giveaways:
+    running = _guild_giveaways(interaction.guild.id)
+    if not running:
         await interaction.response.send_message("📭 There are no active giveaways right now.", ephemeral=True)
         return
     embed = discord.Embed(title="🎉 Active Giveaway", color=discord.Color.gold())
-    for msg_id, data in active_giveaways.items():
+    for msg_id, data in running.items():
         timestamp_unix = int(data["ends_at"].timestamp())
         has_timer = data.get("timer_task") is not None and not data["timer_task"].done()
         time_str = f"<t:{timestamp_unix}:R>" if has_timer else "Manual end"

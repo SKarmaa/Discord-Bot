@@ -371,6 +371,8 @@ def _same_channel_error(guild, author) -> str | None:
     vc = guild.voice_client
     if not vc:
         return "❌ I'm not playing anything right now."
+    if is_admin_user(author):       # admins can control playback from anywhere
+        return None
     if not author.voice or author.voice.channel != vc.channel:
         return "❌ You need to be in my voice channel to do that."
     return None
@@ -381,11 +383,14 @@ async def do_play(guild, author, channel, send, query: str):
         return await send(content="❌ yt-dlp isn't installed on the bot's machine.")
     if not query or not query.strip():
         return await send(content="❌ Tell me what to play: a song name or a YouTube link.")
-    if not author.voice or not author.voice.channel:
+    vc = guild.voice_client
+    target = author.voice.channel if author.voice else None
+    # Admins can queue from anywhere: into the channel the bot is already in.
+    if vc and is_admin_user(author) and (target is None or vc.is_playing() or vc.is_paused()):
+        target = vc.channel
+    if target is None:
         return await send(content="❌ Join a voice channel first.")
 
-    target = author.voice.channel
-    vc = guild.voice_client
     if vc and vc.channel != target:
         if vc.is_playing() or vc.is_paused():
             return await send(content=f"❌ I'm already playing in {vc.channel.mention}.")

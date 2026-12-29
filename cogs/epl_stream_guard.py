@@ -38,7 +38,8 @@ Gated behind features.json -> "epl_stream_guard" (needs "epl_tracker",
    react ✅ / ❌. When a strict majority of the people in the VC have ✅'d
    (the requester counts as ✅), the bot switches channel. The vote fails on
    timeout or once a majority is no longer reachable. People who leave the VC
-   stop counting; people who join can vote.
+   stop counting; people who join can vote. Admins can request and vote from
+   outside the VC; each one who does is added to the voter count.
 """
 import asyncio
 import json
@@ -50,10 +51,13 @@ from discord.ext import commands
 
 from bot_instance import bot
 from config import FEATURES, FEATURES_FILE
+from core import store
 from core.features import require_feature
+from core.guild_channels import stream_text_channel
+from core.permissions import is_admin_user
 from cogs.pc_control import (
-    STB_STATE, _pc_admin_check, _send_adb_app, _send_adb_keyevent,
-    _send_ahk_command, adb_shell, stb_default_channel, stb_power_state,
+    STB_STATE, set_stb_state, _pc_admin_check, _send_adb_app, _send_adb_keyevent,
+    _send_ahk_command, adb_shell, stb_adb_ready, stb_default_channel, stb_power_state,
     stb_read_banner, stb_tune_channel,
 )
 
@@ -97,7 +101,7 @@ def _expected_channel() -> str:
 
 
 def _report_channel():
-    return bot.get_channel(FEATURES.get("epl_target_channel_id") or FEATURES.get("target_channel_id", 0))
+    return stream_text_channel()
 
 
 def _is_streaming() -> bool:
@@ -135,7 +139,7 @@ def _save_feature(key: str, value) -> None:
 # ── shared state ────────────────────────────────────────────────────────────
 
 _box_lock = asyncio.Lock()          # serialises every action on the box/Discord client
-_guard_enabled = True               # runtime on/off (.eplguard on/off)
+_guard_enabled = bool(store.get("epl_guard_enabled", True))   # .eplguard on/off, kept across restarts
 _stream_started_at = 0.0            # monotonic time of the last stream start
 _loop_started = False
 _repair_last: dict[str, float] = {}  # repair name -> monotonic time of last attempt
@@ -153,7 +157,7 @@ def on_stream_start() -> str:
     _repair_last.clear()
     _repair_fails.clear()
     _alerted.clear()
-    STB_STATE["channel"] = None
+    set_stb_state(channel=None, needs_tune=False)
     return stb_default_channel()
 
 
@@ -344,10 +348,14 @@ async def run_guard_pass(channel, force: bool = False) -> list[str]:
         if awake is None:
             if _may_try("adb"):
                 _repair_last["adb"] = time.monotonic()
-                await _record("adb", False, channel, "Can't reach the NetTV box over ADB")
+                ready, why = await stb_adb_ready()
+                reason = "" if ready else f": {why[:300]}"
+                await _record("adb", False, channel, f"Can't control the NetTV box over ADB{reason}")
         else:
             if _repair_fails.get("adb") or "adb" in _alerted:
                 await _record("adb", True, channel, "ADB connection to the NetTV box")
+            if STB_STATE.get("needs_tune"):      # the start sequence couldn't tune it
+                retune = True
             if not awake and _may_try("power"):
                 _repair_last["power"] = time.monotonic()
                 await _note(channel, "📺 NetTV box is off/asleep — waking it…")
@@ -464,10 +472,12 @@ async def epl_guard_cmd(ctx: commands.Context, action: str = "status"):
     action = action.lower()
     if action in ("on", "enable"):
         _guard_enabled = True
+        store.put("epl_guard_enabled", True)
         await ctx.reply("🛡️ Stream guard **on** — it runs while the EPL stream is live.")
     elif action in ("off", "disable"):
         _guard_enabled = False
-        await ctx.reply("🛡️ Stream guard **off** (until `.eplguard on` or a bot restart).")
+        store.put("epl_guard_enabled", False)
+        await ctx.reply("🛡️ Stream guard **off** (until `.eplguard on`).")
     elif action in ("fix", "repair"):
         await ctx.reply("🛡️ Running a check-and-repair pass…")
         actions = await run_guard_pass(ctx.channel, force=True)
@@ -541,6 +551,16 @@ def _eligible_voters(guild: discord.Guild) -> set[int]:
     return ids
 
 
+def _remote_admins(guild: discord.Guild, user_ids: set[int]) -> set[int]:
+    """Which of these users are admins — they may vote from outside the VC."""
+    ids = set()
+    for uid in user_ids:
+        member = guild.get_member(uid)
+        if member is not None and not member.bot and uid != _account_id() and is_admin_user(member):
+            ids.add(uid)
+    return ids
+
+
 def _resolve_target(arg: str, current: str) -> str | None:
     nums = list(_channel_names().keys())          # ["504", "505"]
     arg = (arg or "").strip().lower()
@@ -562,8 +582,8 @@ def _vote_embed(vote: _Vote, yes: int, no: int, n: int, need: int, result: str |
     cur = _expected_channel()
     e = discord.Embed(title="📺 Channel switch vote", color=color)
     e.description = (f"<@{vote.requester_id}> wants to switch **{_label(cur)}** → **{_label(vote.target)}**.\n"
-                     f"Everyone in <#{_vc_id()}> can vote: react {YES} to accept, {NO} to reject.")
-    e.add_field(name="Votes", value=f"{YES} {yes}  •  {NO} {no}  •  in VC: {n}")
+                     f"Everyone in <#{_vc_id()}> (and admins anywhere) can vote: react {YES} to accept, {NO} to reject.")
+    e.add_field(name="Votes", value=f"{YES} {yes}  •  {NO} {no}  •  voters: {n}")
     e.add_field(name="Needed", value=f"{need} {YES} (majority)")
     if result:
         e.add_field(name="Result", value=result, inline=False)
@@ -595,6 +615,7 @@ async def _evaluate_vote(final: bool = False):
             elif str(r.emoji) == NO:
                 no_ids = {u.id async for u in r.users()}
         eligible = _eligible_voters(guild)
+        eligible |= _remote_admins(guild, yes_ids | no_ids | {vote.requester_id})
         if vote.requester_id not in no_ids:
             yes_ids.add(vote.requester_id)
         yes_ids -= no_ids                     # reacted both -> counts as no
@@ -616,7 +637,7 @@ async def _evaluate_vote(final: bool = False):
         _last_vote_end = time.monotonic()
 
     if not passed:
-        why = "nobody left in the VC" if n == 0 else ("time's up" if final and not impossible else "majority said no")
+        why = "nobody left to vote" if n == 0 else ("time's up" if final and not impossible else "majority said no")
         await msg.edit(embed=_vote_embed(vote, y, nn, n, need, f"❌ Not switching — {why}.",
                                          discord.Color.red()),
                        allowed_mentions=discord.AllowedMentions.none())
@@ -645,11 +666,13 @@ async def _vote_timer(vote: _Vote):
 async def channel_vote_cmd(ctx: commands.Context, *, target: str = ""):
     """Ask the people in the stream VC to vote on switching the NetTV channel
     between Star Sports Select HD 1 (504) and Star Sports Select HD 2 (505).
+    Admins can use it from outside the VC.
     `.chvote` switches to the other one; `.chvote 1` / `.chvote 2` / `.chvote 505` pick one."""
     global _active_vote
     if ctx.guild is None:
         return
-    if not (ctx.author.voice and ctx.author.voice.channel and ctx.author.voice.channel.id == _vc_id()):
+    in_vc = ctx.author.voice and ctx.author.voice.channel and ctx.author.voice.channel.id == _vc_id()
+    if not in_vc and not is_admin_user(ctx.author):
         await ctx.reply(f"❌ You need to be in <#{_vc_id()}> to request a channel switch.")
         return
     if not _stream_live():
@@ -675,7 +698,7 @@ async def channel_vote_cmd(ctx: commands.Context, *, target: str = ""):
 
     duration = int(FEATURES.get("epl_channel_vote_seconds", 120) or 120)
     vote = _Vote(ctx.guild.id, ctx.channel.id, 0, ctx.author.id, tgt, time.time() + duration)
-    n = len(_eligible_voters(ctx.guild))
+    n = len(_eligible_voters(ctx.guild) | _remote_admins(ctx.guild, {ctx.author.id}))
     msg = await ctx.send(embed=_vote_embed(vote, 1, 0, n, n // 2 + 1),
                          allowed_mentions=discord.AllowedMentions.none())
     vote.message_id = msg.id

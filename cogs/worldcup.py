@@ -20,8 +20,8 @@ import discord
 from discord.ext import commands
 
 from bot_instance import bot
-from config import FEATURES
 from core.features import require_feature
+from core.guild_channels import stream_text_channel
 from core.mention_safety import neutralize_mentions
 from cogs.pc_control import _send_ahk_command, _pc_admin_check
 
@@ -216,7 +216,7 @@ async def _wc_scheduler_loop():
             await asyncio.sleep(30)
             continue
 
-        channel = bot.get_channel(FEATURES.get("target_channel_id", 0))
+        channel = stream_text_channel()
         if channel is None:
             await asyncio.sleep(30)
             continue
@@ -394,7 +394,7 @@ async def _wc_live_score_loop():
             await asyncio.sleep(SCORE_UPDATE_INTERVAL)
             continue
 
-        channel = bot.get_channel(FEATURES.get("target_channel_id", 0))
+        channel = stream_text_channel()
         if channel is None:
             await asyncio.sleep(SCORE_UPDATE_INTERVAL)
             continue

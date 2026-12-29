@@ -1,9 +1,10 @@
 """cogs/confession.py — anonymous confession box."""
 import discord
+from discord import app_commands
 
 from bot_instance import bot
-from config import CONFIG
 from core.features import require_feature
+from core.guild_channels import guild_channel
 from core.state import confession_store
 
 FEATURE = "confessions"
@@ -19,16 +20,12 @@ class ConfessionModal(discord.ui.Modal, title="Submit a Confession"):
     )
 
     async def on_submit(self, interaction: discord.Interaction):
-        confession_channel_id = CONFIG.get("confession_channel_id", 0)
-        if not confession_channel_id:
+        channel = guild_channel(interaction.guild, "confession")
+        if not channel:
             await interaction.response.send_message(
-                "❌ Confession channel not configured! Ask an admin to set `confession_channel_id` in bot_data.json.",
+                "❌ This server has no confession channel. Ask an admin to run `/setchannel`.",
                 ephemeral=True
             )
-            return
-        channel = bot.get_channel(confession_channel_id)
-        if not channel:
-            await interaction.response.send_message("❌ Confession channel not found!", ephemeral=True)
             return
 
         embed = discord.Embed(
@@ -48,6 +45,7 @@ class ConfessionModal(discord.ui.Modal, title="Submit a Confession"):
 
 
 @bot.tree.command(name="confess", description="Submit an anonymous confession")
+@app_commands.guild_only()
 @require_feature(FEATURE)
 async def confess_command(interaction: discord.Interaction):
     await interaction.response.send_modal(ConfessionModal())

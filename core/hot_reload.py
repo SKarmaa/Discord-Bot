@@ -23,10 +23,6 @@ WHAT THIS CANNOT RELOAD (needs a real process restart instead):
     its import machinery warmed up; a brand-new dependency needs a fresh
     Python process to become importable at all.
 
-Minor side effect: reloading core/ai_client.py recreates the AI rate
-limiter object, so every user's AI cooldown resets to zero on each hot
-reload.
-
 Also note: if a change ADDS, REMOVES, or changes the parameters of a slash
 command, this calls bot.tree.sync() to push that to Discord — like any
 slash command sync, that can take a little while to show up for users
@@ -44,7 +40,8 @@ CORE_MODULES = [
     "core.ai_client",
     "core.nepali_calendar",
     "core.features",
-    # core.state is deliberately excluded — see module docstring.
+    "core.guild_channels",
+    # core.state and core.store are deliberately excluded — see module docstring.
 ]
 
 COG_MODULES = [
@@ -58,6 +55,7 @@ COG_MODULES = [
     "cogs.admin_broadcast",
     "cogs.pc_control",
     "cogs.worldcup",
+    "cogs.server_setup",
     "cogs.music",
     # cogs.deploy is deliberately excluded: it's the module currently
     # running this reload. A change to deploy.py itself needs a restart.

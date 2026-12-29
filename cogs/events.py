@@ -19,6 +19,7 @@ from config import CONFIG, FEATURES, TRIGGER_WORDS, WELCOME_MESSAGES, WITTY_RESP
 from core.ai_client import VIP_USER_ID, ai_rate_limiter, query_gemini_api
 from core.agentai_provider import get_agentai_v2_runtime
 from core.agentai_runtime import ToolCallStatus
+from core.guild_channels import guild_channel
 from core.mention_safety import is_prompt_safe, neutralize_mentions, sanitize_ai_response
 from core.permissions import is_admin_user
 from core.state import snipe_store
@@ -40,6 +41,16 @@ async def on_ready():
         )
     )
 
+    # Discord sends "ready" again after some lost connections. Memory is still
+    # intact then, so start timers, servers and background loops only once.
+    if getattr(bot, "_kp_started", False):
+        print("🔁 Reconnected — background tasks are already running.")
+        return
+    bot._kp_started = True
+
+    from cogs.utility import restore_reminders
+    restore_reminders()
+
     if FEATURES.get("giveaways", True):
         from cogs.giveaway import restore_giveaways
         await restore_giveaways()
@@ -50,13 +61,6 @@ async def on_ready():
         print("🖥️  PC control (AHK bridge) armed.")
     else:
         print("🖥️  PC control disabled (features.json -> pc_control=false).")
-
-    if FEATURES.get("stb_ir_control", False):
-        from cogs.pc_control import start_arduino_bridge
-        start_arduino_bridge()
-        print("📺 Arduino IR bridge (NetTV power control) armed.")
-    else:
-        print("📺 Arduino IR bridge disabled (features.json -> stb_ir_control=false).")
 
     if FEATURES.get("stb_adb_control", False):
         from cogs.pc_control import connect_adb
@@ -93,12 +97,10 @@ async def on_member_join(member):
         return
     if not WELCOME_MESSAGES:
         return
-    welcome_channel_id = CONFIG.get("welcome_channel_id", 0)
-    if welcome_channel_id:
-        channel = bot.get_channel(welcome_channel_id)
-        if channel:
-            message = random.choice(WELCOME_MESSAGES).format(user=member.mention)
-            await channel.send(message)
+    channel = guild_channel(member.guild, "welcome")
+    if channel:
+        message = random.choice(WELCOME_MESSAGES).format(user=member.mention)
+        await channel.send(message)
 
 
 @bot.event

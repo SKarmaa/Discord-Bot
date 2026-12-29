@@ -26,6 +26,7 @@ from cogs import (  # noqa: F401
     worldcup,
     epl,
     epl_stream_guard,
+    server_setup,
     music,
 )
 

@@ -5,6 +5,7 @@ import time
 import aiohttp
 
 from config import FEATURES, GEMINI_API_KEY
+from core import store
 
 AI_PERSONA_PROMPT = """You are KP Oli - a goofy, funny Nepali politician in a Discord server.
 Your personality:
@@ -63,7 +64,7 @@ class AIRateLimiter:
 
     def __init__(self, cooldown_minutes: int = 10):
         self.cooldown_minutes = cooldown_minutes
-        self.user_last_query = {}
+        self.user_last_query = {int(u): t for u, t in store.get("ai_cooldowns", {}).items()}
 
     def can_query(self, user_id: int) -> tuple[bool, int]:
         now = time.time()
@@ -75,7 +76,10 @@ class AIRateLimiter:
         return False, int(cooldown_seconds - time_passed)
 
     def record_query(self, user_id: int):
-        self.user_last_query[user_id] = time.time()
+        now = time.time()
+        self.user_last_query[user_id] = now
+        store.put("ai_cooldowns", {str(u): t for u, t in self.user_last_query.items()
+                                   if now - t < self.cooldown_minutes * 60})
 
     def get_remaining_time(self, user_id: int) -> str:
         _, seconds = self.can_query(user_id)

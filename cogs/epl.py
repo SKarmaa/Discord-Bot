@@ -20,16 +20,17 @@ the same "join" / "disconnect" / "streamstart" / "streamstop" AHK commands
 pc_control.py already exposes (streamstart/streamstop now toggle the
 camera — see ahk bridge script — not a browser screen-share). If the
 "epl_control_stb_power" toggle is on, those two functions also add a
-"stbon"/"stboff" step routed to the Arduino IR bridge instead of AHK —
-see cogs/pc_control.py's stb_ir_control section.
+"stbadbon"/"stbadboff" step sent to the box over ADB instead of AHK —
+see cogs/pc_control.py's stb_adb_control section.
 
-Commands (.eplenable / .epldisable / .eplstatus / .epltest / .eplreset /
+Commands (.eplenable / .epldisable / .eplpause / .eplresume / .eplstatus / .epltest / .eplreset /
 .eplscores / .eplscore / .eplgo / .eplend) are all individually gated by
 @require_feature("epl_tracker") below.
 """
 import asyncio
 import os
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 import discord
@@ -38,10 +39,12 @@ from discord.ext import commands
 
 from bot_instance import bot
 from config import FEATURES
+from core import store
 from core.features import require_feature
+from core.guild_channels import stream_text_channel
 from core.mention_safety import neutralize_mentions
 from cogs.pc_control import (
-    _send_ahk_command, _send_ir_command, _send_adb_keyevent, _pc_admin_check,
+    _send_ahk_command, _send_adb_keyevent, _pc_admin_check,
     stb_full_start_sequence, stb_full_end_sequence,
 )
 from cogs.epl_stream_guard import on_stream_start as _guard_on_stream_start
@@ -94,24 +97,60 @@ EPL_PRE_WINDOW_HIGH = 5.5              # minutes before kickoff - end of firing 
 EPL_POST_DELAY      = 5                # minutes after FINISHED before firing post-sequence
 EPL_FALLBACK_MINUTES = 130             # fallback: fire post-match N min after kickoff if API stale
 
+# ── Saved state (bot_state.json) ────────────────────────────────────────────
+# So a restart mid-match neither forgets the stream nor repeats a sequence.
+_epl_score_refs: dict[str, list] = {}   # match id -> [channel id, message id, last render]
+_epl_streaming_since: str | None = None
+_epl_paused_until: datetime | None = None   # .eplpause; stays set until the scheduler has caught up
+EPL_STATE_MAX_HOURS = 12                # an older "stream is on" is a leftover, ignore it
+
+
+def _load_epl_state():
+    global EPL_SCHEDULER_ENABLED, _epl_streaming_active, _epl_streaming_since, _epl_paused_until
+    s = store.get("epl", {})
+    if s.get("paused_until"):
+        _epl_paused_until = datetime.fromisoformat(s["paused_until"])
+    EPL_SCHEDULER_ENABLED = s.get("enabled", True)
+    _epl_scheduled.update(s.get("scheduled", {}))
+    _epl_finished_at.update({k: datetime.fromisoformat(v) for k, v in s.get("finished_at", {}).items()})
+    _epl_score_refs.update(s.get("score_messages", {}))
+    if store.is_recent(s.get("streaming_since"), EPL_STATE_MAX_HOURS):
+        _epl_streaming_active = True
+        _epl_streaming_since = s["streaming_since"]
+        _epl_active_matches.update(s.get("active_matches", []))
+
+
+def _save_epl_state():
+    global _epl_streaming_since
+    if not _epl_streaming_active:
+        _epl_streaming_since = None
+    elif _epl_streaming_since is None:
+        _epl_streaming_since = store.now_iso()
+    store.put("epl", {
+        "enabled": EPL_SCHEDULER_ENABLED,
+        "paused_until": _epl_paused_until.isoformat() if _epl_paused_until else None,
+        "scheduled": _epl_scheduled,
+        "finished_at": {k: v.isoformat() for k, v in _epl_finished_at.items()},
+        "streaming_since": _epl_streaming_since,
+        "active_matches": sorted(_epl_active_matches),
+        "score_messages": _epl_score_refs,
+    })
+
+
+_load_epl_state()
+
 # Pre-match command sequence: optionally power the STB on first (if
 # "epl_control_stb_power" is enabled in features.json), then join VC, then
 # turn the camera on. Built as a function (not a fixed list) so flipping
 # these toggles takes effect on the next fire without a restart.
 #
-# Two power-control methods can be configured (cogs/pc_control.py has the
-# setup for each): ADB (stb_adb_control — preferred when available, since
-# KEYCODE_WAKEUP/KEYCODE_SLEEP are real distinct commands, not a toggle)
-# and Arduino+IR (stb_ir_control — the fallback for boxes with no
-# Developer Options, where the remote may only have a single toggle
-# button). If both happen to be enabled, ADB wins.
+# Power control goes over ADB, so it also needs stb_adb_control (setup is in
+# cogs/pc_control.py).
 def _epl_pre_commands() -> list[str]:
     cmds = []
     if FEATURES.get("epl_control_stb_power", False):
         if FEATURES.get("stb_adb_control", False):
             cmds.append("stbadbon")
-        elif FEATURES.get("stb_ir_control", False):
-            cmds.append("stbon")
     cmds += ["join", "streamstart"]
     return cmds
 
@@ -122,22 +161,10 @@ def _epl_post_commands() -> list[str]:
     if FEATURES.get("epl_control_stb_power", False):
         if FEATURES.get("stb_adb_control", False):
             cmds.append("stbadboff")
-        elif FEATURES.get("stb_ir_control", False):
-            cmds.append("stboff")
     return cmds
 
 
-# "stbon"/"stboff" don't go through the AHK bridge like everything else —
-# they're a direct serial command to the Arduino IR bridge instead. This
-# maps the EPL-sequence command name to the exact string ir_bridge.ino
-# expects (see cogs/pc_control.py's stbon/stboff commands for the same
-# on/off-with-toggle-fallback logic; this sequence path calls the same
-# underlying names for consistency but does not do the toggle fallback
-# itself — if you haven't configured POWER_ON/POWER_OFF in ir_bridge.ino,
-# use .stbtest to check before relying on the auto-scheduler for this).
-_STB_IR_COMMAND_MAP = {"stbon": "POWER_ON", "stboff": "POWER_OFF"}
-
-# "stbadbon"/"stbadboff" similarly bypass the AHK bridge, going straight to
+# "stbadbon"/"stbadboff" bypass the AHK bridge, going straight to
 # pc_control.py's ADB keyevent sender instead — see _epl_run_sequence below.
 _STB_ADB_COMMAND_MAP = {"stbadbon": "wake", "stbadboff": "sleep"}
 
@@ -233,16 +260,13 @@ async def _epl_fetch_matches() -> list[dict]:
 async def _epl_run_sequence(commands: list[str], label: str, channel: discord.TextChannel):
     """Send a sequence of commands with a short gap, posting status in channel.
     Most steps go through the AHK bridge (join/streamstart/streamstop/
-    disconnect); stbon/stboff go straight to the Arduino IR bridge (see
-    _STB_IR_COMMAND_MAP), and stbadbon/stbadboff go straight to the ADB
-    keyevent sender (see _STB_ADB_COMMAND_MAP) instead. No browser/page to
+    disconnect); stbadbon/stbadboff go straight to the ADB keyevent sender
+    (see _STB_ADB_COMMAND_MAP) instead. No browser/page to
     wait on here (unlike WC's clickplay), so a 5s gap is plenty between
     steps."""
     await channel.send(f"🏴󠁧󠁢󠁥󠁮󠁧󠁿 **EPL Auto-Scheduler** › {label} — starting sequence…")
     for i, cmd in enumerate(commands):
-        if cmd in _STB_IR_COMMAND_MAP:
-            ok, msg = await _send_ir_command(_STB_IR_COMMAND_MAP[cmd])
-        elif cmd in _STB_ADB_COMMAND_MAP:
+        if cmd in _STB_ADB_COMMAND_MAP:
             ok, msg = await _send_adb_keyevent(_STB_ADB_COMMAND_MAP[cmd])
         else:
             ok, msg = await _send_ahk_command(cmd, timeout=8.0)
@@ -257,7 +281,7 @@ async def _epl_run_full_start(label: str, channel: discord.TextChannel):
     """Dispatch the start sequence: the full power+channel+join+camera
     sequence over ADB when available (preferred — real distinct power
     keyevent, and can switch to the right channel), otherwise fall back to
-    the AHK-only join+camera sequence (optionally with Arduino IR power).
+    the AHK-only join+camera sequence.
     Every start resets the channel to the default (504 = Star Sports Select HD 1)
     and tells the stream guard a start is in progress."""
     start_channel = _guard_on_stream_start()
@@ -275,8 +299,8 @@ async def _epl_run_full_start(label: str, channel: discord.TextChannel):
 
 async def _epl_run_full_end(label: str, channel: discord.TextChannel):
     """Dispatch the end sequence: sleep (ADB) + disconnect when ADB power
-    control is on, otherwise the old AHK/IR camera-off + disconnect (+
-    optional IR power-off) sequence."""
+    control is on, otherwise the AHK-only camera-off + disconnect
+    sequence."""
     if FEATURES.get("epl_control_stb_power", False) and FEATURES.get("stb_adb_control", False):
         await channel.send(f"🏴󠁧󠁢󠁥󠁮󠁧󠁿 **EPL Auto-Scheduler** › {label} — starting sequence…")
         results = await stb_full_end_sequence()
@@ -289,6 +313,41 @@ async def _epl_run_full_end(label: str, channel: discord.TextChannel):
         await _epl_run_sequence(_epl_post_commands(), label, channel)
 
 
+def _epl_is_paused() -> bool:
+    return _epl_paused_until is not None and datetime.now(timezone.utc) < _epl_paused_until
+
+
+async def _epl_catch_up_after_pause(channel) -> None:
+    """A pause just ended: write off matches that finished meanwhile, and start
+    the stream if a match is on (unless it's already running)."""
+    global _epl_paused_until, _epl_streaming_active, _epl_cache_time
+    pause = _epl_paused_until
+    _epl_cache_time = 0.0
+    matches = await _epl_fetch_matches()
+    if not matches or _epl_paused_until != pause:
+        return                  # no match list yet, or paused again: next round
+    now = datetime.now(timezone.utc)
+    live = []
+    for m in matches:
+        mid, mins_in = m["id"], (now - m["kickoff"]).total_seconds() / 60
+        if m["status"] == "FINISHED":
+            _epl_scheduled[f"{mid}_pre"] = _epl_scheduled[f"{mid}_post"] = "fired"
+            _epl_active_matches.discard(mid)
+        elif f"{mid}_post" in _epl_scheduled or f"{mid}_ended" in _epl_scheduled:
+            continue
+        elif m["status"] in ("IN_PLAY", "PAUSED") or (
+                m["status"] in ("TIMED", "SCHEDULED") and -EPL_PRE_WINDOW_LOW < mins_in < EPL_FALLBACK_MINUTES):
+            _epl_scheduled[f"{mid}_pre"] = "fired"
+            _epl_active_matches.add(mid)
+            live.append(m["name"])
+    _epl_paused_until = None
+    if live and not _epl_streaming_active:
+        _epl_streaming_active = True
+        asyncio.create_task(_epl_run_full_start(f"Pause over — **{', '.join(live)}** is on", channel))
+    elif not _epl_streaming_active:
+        await channel.send("▶️ EPL pause is over. The next match will start on its own.")
+
+
 async def _epl_scheduler_loop():
     """Background task - polls every 30 s and fires commands at the right times."""
     global _epl_streaming_active
@@ -298,13 +357,28 @@ async def _epl_scheduler_loop():
     # Startup guard: pre-mark all already-FINISHED/past matches so we never
     # fire post-match commands for games that ended before this session.
     try:
+        # Wait for a real match list (no internet yet?). Starting without one
+        # would make every finished match look like it had only just ended.
         startup_matches = await _epl_fetch_matches()
+        while not startup_matches:
+            await asyncio.sleep(30)
+            startup_matches = await _epl_fetch_matches()
+        known = {m["id"] for m in startup_matches}      # forget last season's matches
+        for old in [k for k in _epl_scheduled if k.split("_")[0] not in known]:
+            del _epl_scheduled[old]
+        for old in [k for k in _epl_finished_at if k not in known]:
+            del _epl_finished_at[old]
         now_utc_boot = datetime.now(timezone.utc)
         skipped = 0
         for m in startup_matches:
             post_key = f"{m['id']}_post"
             pre_key  = f"{m['id']}_pre"
-            if m["status"] == "FINISHED":
+            # Not if the scheduler is off or paused, .eplend was used, or it already ended.
+            resume = (EPL_SCHEDULER_ENABLED and _epl_paused_until is None and post_key not in _epl_scheduled
+                      and f"{m['id']}_ended" not in _epl_scheduled)
+            if m["status"] == "FINISHED" and m["id"] in _epl_active_matches and post_key not in _epl_scheduled:
+                pass    # ended while the bot was down: the loop below still runs the end sequence
+            elif m["status"] == "FINISHED":
                 _epl_scheduled.setdefault(post_key, "fired")
                 _epl_scheduled.setdefault(pre_key,  "fired")
                 _epl_finished_at.setdefault(m["id"], now_utc_boot)
@@ -315,16 +389,18 @@ async def _epl_scheduler_loop():
                 # the stream counts as running (stream guard + .chvote work,
                 # and the end sequence still fires when it finishes).
                 mins_in = (now_utc_boot - m["kickoff"]).total_seconds() / 60
-                if m["status"] in ("IN_PLAY", "PAUSED") or (
-                        m["status"] in ("TIMED", "SCHEDULED") and mins_in < EPL_FALLBACK_MINUTES):
+                if resume and (m["status"] in ("IN_PLAY", "PAUSED") or (
+                        m["status"] in ("TIMED", "SCHEDULED") and mins_in < EPL_FALLBACK_MINUTES)):
                     _epl_active_matches.add(m["id"])
                     _epl_streaming_active = True
             elif (m["kickoff"] - now_utc_boot).total_seconds() / 60 < EPL_PRE_WINDOW_LOW:
                 # Inside the last few minutes before kickoff — the pre-window
                 # was missed while the bot was down, so treat it as started.
                 _epl_scheduled.setdefault(pre_key, "fired")
-                _epl_active_matches.add(m["id"])
-                _epl_streaming_active = True
+                if resume:
+                    _epl_active_matches.add(m["id"])
+                    _epl_streaming_active = True
+        _save_epl_state()
         print(f"🏴󠁧󠁢󠁥󠁮󠁧󠁿 Startup: pre-armed {skipped} already-finished matches (won't fire post-match).")
         if _epl_streaming_active:
             print(f"🏴󠁧󠁢󠁥󠁮󠁧󠁿 Startup: {len(_epl_active_matches)} match(es) live/about to start — "
@@ -337,12 +413,21 @@ async def _epl_scheduler_loop():
             await asyncio.sleep(30)
             continue
 
-        channel = bot.get_channel(FEATURES.get("epl_target_channel_id") or FEATURES.get("target_channel_id", 0))
+        channel = stream_text_channel()
         if channel is None:
             await asyncio.sleep(30)
             continue
 
+        if _epl_is_paused():
+            await asyncio.sleep(30)
+            continue
+
         try:
+            if _epl_paused_until is not None:
+                await _epl_catch_up_after_pause(channel)
+                if _epl_paused_until is not None:       # couldn't catch up yet
+                    await asyncio.sleep(30)
+                    continue
             matches  = await _epl_fetch_matches()
             now_utc  = datetime.now(timezone.utc)
 
@@ -390,7 +475,9 @@ async def _epl_scheduler_loop():
                         _epl_scheduled[post_key] = "fired"
                         _epl_active_matches.discard(mid)
                         print(f"[EPL Scheduler] POST-MATCH (API FINISHED+{EPL_POST_DELAY}m) -> {name}")
-                        if not _epl_active_matches:
+                        if not _epl_active_matches and not (_epl_streaming_active or minutes_since_start < 360):
+                            pass    # old match, nothing streaming: nothing to end
+                        elif not _epl_active_matches:
                             _epl_streaming_active = False
                             asyncio.create_task(
                                 _epl_run_full_end(f"Post-match — **{name}** has ended!", channel)
@@ -406,7 +493,9 @@ async def _epl_scheduler_loop():
                     _epl_scheduled[post_key] = "fired"
                     _epl_active_matches.discard(mid)
                     print(f"[EPL Scheduler] POST-MATCH (fallback {EPL_FALLBACK_MINUTES}m) -> {name}")
-                    if not _epl_active_matches:
+                    if not _epl_active_matches and not (_epl_streaming_active or minutes_since_start < 360):
+                        pass
+                    elif not _epl_active_matches:
                         _epl_streaming_active = False
                         asyncio.create_task(
                             _epl_run_full_end(f"Post-match — **{name}** (fallback timer, API may be stale)", channel)
@@ -421,6 +510,7 @@ async def _epl_scheduler_loop():
 
         except Exception as e:
             print(f"[EPL Scheduler] Loop error: {e}")
+        _save_epl_state()
 
         await asyncio.sleep(30)
 
@@ -505,6 +595,12 @@ async def _epl_live_score_loop():
     Posts + keeps editing live-score embeds for every IN_PLAY / PAUSED match."""
     await bot.wait_until_ready()
     print("📊 EPL live-score tracker started.")
+    # Keep editing the score messages posted before a restart.
+    for mid, (channel_id, message_id, render) in _epl_score_refs.items():
+        old_channel = bot.get_channel(channel_id)
+        if old_channel:
+            _epl_score_messages[mid] = old_channel.get_partial_message(message_id)
+            _epl_last_score_render[mid] = render
     await asyncio.sleep(5)
 
     while not bot.is_closed():
@@ -512,7 +608,7 @@ async def _epl_live_score_loop():
             await asyncio.sleep(SCORE_UPDATE_INTERVAL)
             continue
 
-        channel = bot.get_channel(FEATURES.get("epl_target_channel_id") or FEATURES.get("target_channel_id", 0))
+        channel = stream_text_channel()
         if channel is None:
             await asyncio.sleep(SCORE_UPDATE_INTERVAL)
             continue
@@ -550,8 +646,11 @@ async def _epl_live_score_loop():
                         try:
                             await _epl_score_messages[mid].edit(embed=embed)
                             _epl_last_score_render[mid] = fingerprint
+                            if mid in _epl_score_refs:
+                                _epl_score_refs[mid][2] = fingerprint
                         except discord.NotFound:
                             del _epl_score_messages[mid]
+                            _epl_score_refs.pop(mid, None)
                         except Exception:
                             pass
                 else:
@@ -563,14 +662,17 @@ async def _epl_live_score_loop():
                     )
                     _epl_score_messages[mid]    = msg
                     _epl_last_score_render[mid] = fingerprint
+                    _epl_score_refs[mid] = [msg.channel.id, msg.id, fingerprint]
                     print(f"[EPL Scores] Posted live score embed for {match['name']}")
 
                 if status == "FINISHED":
                     _epl_scheduled[score_done_key] = "done"
+                    _epl_score_refs.pop(mid, None)
                     print(f"[EPL Scores] Final score posted for {match['name']}")
 
         except Exception as e:
             print(f"[EPL Scores] Loop error: {e}")
+        _save_epl_state()
 
         await asyncio.sleep(SCORE_UPDATE_INTERVAL)
 
@@ -674,12 +776,15 @@ async def epl_score_cmd(ctx: commands.Context, *, team: str = ""):
 async def epl_go(ctx: commands.Context):
     """Manually run the full stream-start sequence (same one the scheduler
     uses): power on -> channel -> join -> camera on (ADB mode), or
-    join -> camera on (AHK/IR-only mode). (Admins only)"""
+    join -> camera on (AHK-only mode). (Admins only)"""
     if not _pc_admin_check(ctx):
         await ctx.reply("❌ You need Administrator permission to use this command.")
         return
-    global _epl_streaming_active
+    global _epl_streaming_active, _epl_paused_until
     _epl_streaming_active = True
+    if _epl_is_paused():                    # starting by hand ends a pause
+        _epl_paused_until = datetime.now(timezone.utc)
+    _save_epl_state()
     await _epl_run_full_start("Manual Stream Start", ctx.channel)
 
 
@@ -688,7 +793,7 @@ async def epl_go(ctx: commands.Context):
 async def epl_end(ctx: commands.Context):
     """Manually run the full stream-end sequence (same one the scheduler
     uses): sleep -> disconnect (ADB mode), or camera off -> disconnect
-    (AHK/IR-only mode). (Admins only)
+    (AHK-only mode). (Admins only)
     NOTE: this ends the stream regardless of whether another match is still
     tracked as active — use this to force-end if the auto-scheduler is
     stuck thinking a match is still live."""
@@ -697,11 +802,71 @@ async def epl_end(ctx: commands.Context):
         return
     global _epl_streaming_active
     _epl_streaming_active = False
+    for mid in _epl_active_matches:             # don't resume these after a restart
+        _epl_scheduled[f"{mid}_ended"] = "manual"
     _epl_active_matches.clear()
+    _save_epl_state()
     await _epl_run_full_end("Manual Stream End", ctx.channel)
 
 
 # ── Admin commands ────────────────────────────────────────────────────────
+
+def _parse_pause(text: str) -> timedelta | None:
+    """"30" / "30m" / "2h" / "1h30m" / "1 day" -> timedelta (a bare number is minutes)."""
+    text = re.sub(r"\s+", "", text.lower())
+    if text.isdecimal() and len(text) < 7:
+        return timedelta(minutes=int(text)) or None
+    m = re.fullmatch(r"(?:(\d{1,4})d(?:ays?)?)?(?:(\d{1,4})h(?:rs?|ours?)?)?(?:(\d{1,6})m(?:ins?|inutes?)?)?", text)
+    if not m:
+        return None
+    d, h, mi = (int(x or 0) for x in m.groups())
+    return timedelta(days=d, hours=h, minutes=mi) or None
+
+
+@require_feature(FEATURE)
+@bot.command(name="eplpause")
+async def epl_pause(ctx: commands.Context, *, duration: str = ""):
+    """Shut the EPL stream down for a while, then carry on automatically. (Admins only)
+    `.eplpause 30m`, `.eplpause 2h`, `.eplpause 1h30m`. `.eplresume` ends it early."""
+    if not _pc_admin_check(ctx):
+        await ctx.reply("❌ You need Administrator permission to use this command.")
+        return
+    global _epl_paused_until, _epl_streaming_active
+    if not duration.strip() and _epl_is_paused():
+        await ctx.reply(f"⏸️ Paused until <t:{int(_epl_paused_until.timestamp())}:f>. Use `.eplresume` to end it now.")
+        return
+    length = _parse_pause(duration)
+    if length is None or length > timedelta(days=30):
+        await ctx.reply("❌ How long? Examples: `.eplpause 30m`, `.eplpause 2h`, `.eplpause 1h30m` (30 days at most).")
+        return
+    was_streaming = _epl_streaming_active
+    _epl_paused_until = datetime.now(timezone.utc) + length
+    _epl_streaming_active = False
+    _epl_active_matches.clear()
+    _save_epl_state()
+    ts = int(_epl_paused_until.timestamp())
+    note = "" if EPL_SCHEDULER_ENABLED else "\n⚠️ The scheduler is also disabled, so it won't come back until `.eplenable`."
+    await ctx.reply(f"⏸️ EPL stream paused until <t:{ts}:f> (<t:{ts}:R>). "
+                    f"If a match is on then, the stream starts again. `.eplresume` ends the pause early.{note}")
+    if was_streaming:
+        await _epl_run_full_end("Stream paused", ctx.channel)
+
+
+@require_feature(FEATURE)
+@bot.command(name="eplresume")
+async def epl_resume(ctx: commands.Context):
+    """End an .eplpause early. (Admins only)"""
+    if not _pc_admin_check(ctx):
+        await ctx.reply("❌ You need Administrator permission to use this command.")
+        return
+    global _epl_paused_until
+    if not _epl_is_paused():
+        await ctx.reply("▶️ The EPL stream isn't paused.")
+        return
+    _epl_paused_until = datetime.now(timezone.utc)      # the scheduler loop takes it from here
+    _save_epl_state()
+    await ctx.reply("▶️ Pause ended. If a match is on, the stream starts within about 30 seconds.")
+
 
 @require_feature(FEATURE)
 @bot.command(name="eplenable")
@@ -712,6 +877,7 @@ async def epl_enable(ctx: commands.Context):
         return
     global EPL_SCHEDULER_ENABLED
     EPL_SCHEDULER_ENABLED = True
+    _save_epl_state()
     await ctx.reply("✅ 🏴󠁧󠁢󠁥󠁮󠁧󠁿 EPL auto-stream scheduler **enabled**!")
 
 
@@ -724,6 +890,7 @@ async def epl_disable(ctx: commands.Context):
         return
     global EPL_SCHEDULER_ENABLED
     EPL_SCHEDULER_ENABLED = False
+    _save_epl_state()
     await ctx.reply("🛑 EPL auto-stream scheduler **disabled**.")
 
 
@@ -732,6 +899,8 @@ async def epl_disable(ctx: commands.Context):
 async def epl_status(ctx: commands.Context):
     """Show upcoming EPL matches and scheduler status."""
     status_str = "✅ Enabled" if EPL_SCHEDULER_ENABLED else "🛑 Disabled"
+    if _epl_is_paused():
+        status_str += f" — ⏸️ paused until <t:{int(_epl_paused_until.timestamp())}:f>"
 
     global _epl_cache_time
     _epl_cache_time = 0.0
@@ -865,10 +1034,12 @@ async def epl_reset(ctx: commands.Context):
     _epl_finished_at.clear()
     _epl_score_messages.clear()
     _epl_last_score_render.clear()
+    _epl_score_refs.clear()
     _epl_active_matches.clear()
     global _epl_cache_time, _epl_streaming_active
     _epl_cache_time = 0.0
     _epl_streaming_active = False
+    _save_epl_state()
     await ctx.reply("🔄 EPL scheduler + live scores reset — all matches re-armed!")
 
 

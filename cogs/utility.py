@@ -6,7 +6,7 @@ afk.
 import asyncio
 import re
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 import discord
@@ -17,7 +17,8 @@ from bot_instance import bot
 from core.features import require_feature
 from core.mention_safety import neutralize_mentions
 from core.nepali_calendar import NEPALI_DATETIME_AVAILABLE, get_upcoming_nepali_festivals
-from core.state import afk_users, active_reminders, snipe_store
+from core import store
+from core.state import afk_users, active_reminders, save_afk, snipe_store
 
 try:
     import nepali_datetime
@@ -644,21 +645,62 @@ async def remind_command(interaction: discord.Interaction, time: str, reminder: 
         ephemeral=False
     )
 
-    async def send_reminder():
-        await asyncio.sleep(seconds)
-        try:
-            embed = discord.Embed(title="⏰ Reminder!", description=safe_reminder, color=discord.Color.yellow())
-            embed.set_footer(text=f"Set {time_str} ago")
-            await interaction.user.send(embed=embed)
-        except discord.Forbidden:
-            try:
-                await interaction.channel.send(f"⏰ {interaction.user.mention} — reminder: **{safe_reminder}**")
-            except Exception:
-                pass
+    rid = str(interaction.id)
+    data = {
+        "user_id": interaction.user.id,
+        "channel_id": interaction.channel_id,
+        "text": safe_reminder,
+        "time_str": time_str,
+        "due": (discord.utils.utcnow() + timedelta(seconds=seconds)).isoformat(),
+    }
+    saved = store.get("reminders", {})
+    saved[rid] = data
+    store.put("reminders", saved)
+    _schedule_reminder(rid, data)
 
-    task = asyncio.create_task(send_reminder())
-    user_reminders = active_reminders.setdefault(interaction.user.id, [])
-    user_reminders.append(task)
+
+def _schedule_reminder(rid: str, data: dict):
+    task = asyncio.create_task(_run_reminder(rid, data))
+    active_reminders.setdefault(data["user_id"], []).append(task)
+
+
+async def _run_reminder(rid: str, data: dict):
+    due = datetime.fromisoformat(data["due"])
+    await asyncio.sleep(max(0, (due - discord.utils.utcnow()).total_seconds()))
+    for _ in range(24 * 60):                    # no internet: keep trying for a day
+        try:
+            await _deliver_reminder(data, due)
+            break
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, discord.DiscordServerError):
+            await asyncio.sleep(60)
+        except Exception as e:
+            print(f"⚠️ Reminder {rid} couldn't be delivered: {e}")
+            break
+    saved = store.get("reminders", {})
+    saved.pop(rid, None)
+    store.put("reminders", saved)
+
+
+async def _deliver_reminder(data: dict, due: datetime):
+    late = (discord.utils.utcnow() - due).total_seconds() > 120
+    embed = discord.Embed(title="⏰ Reminder!", description=data["text"], color=discord.Color.yellow())
+    embed.set_footer(text=f"Set for {data['time_str']}" + (" • late, the bot was offline" if late else ""))
+    user = bot.get_user(data["user_id"]) or await bot.fetch_user(data["user_id"])
+    try:
+        await user.send(embed=embed)
+    except discord.Forbidden:                   # DMs closed
+        channel = bot.get_channel(data["channel_id"])
+        if channel:
+            await channel.send(f"⏰ {user.mention} — reminder: **{data['text']}**")
+
+
+def restore_reminders():
+    """Pick saved reminders back up after a restart (called once from on_ready)."""
+    saved = store.get("reminders", {})
+    for rid, data in saved.items():
+        _schedule_reminder(rid, data)
+    if saved:
+        print(f"✅ Restored {len(saved)} reminder(s) from disk.")
 
 
 # ==================== AFK SYSTEM ====================
@@ -672,6 +714,7 @@ async def afk_command(interaction: discord.Interaction, reason: str = "AFK"):
         "reason": safe_reason,
         "time": discord.utils.utcnow()
     }
+    save_afk()
     await interaction.response.send_message(
         f"💤 **{interaction.user.display_name}** is now AFK: *{safe_reason}*"
     )
@@ -694,6 +737,7 @@ async def afk_listener(message):
 
     if message.author.id in afk_users:
         afk_data = afk_users.pop(message.author.id)
+        save_afk()
         elapsed = discord.utils.utcnow() - afk_data["time"]
         minutes = int(elapsed.total_seconds() // 60)
         time_str = f"{minutes} minute{'s' if minutes != 1 else ''}" if minutes else "less than a minute"

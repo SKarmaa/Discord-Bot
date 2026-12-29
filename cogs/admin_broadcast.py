@@ -12,8 +12,9 @@ import discord
 from discord import app_commands
 
 from bot_instance import bot
-from config import CONFIG, FEATURES, TRIGGER_WORDS, WELCOME_MESSAGES, reload_all
+from config import FEATURES, TRIGGER_WORDS, WELCOME_MESSAGES, reload_all
 from core.features import require_feature
+from core.guild_channels import guild_channel
 from core.mention_safety import EVERYONE_PING
 from core.permissions import is_admin_user
 
@@ -24,18 +25,15 @@ def _broadcast_allowed_mentions():
     return EVERYONE_PING if FEATURES.get("admin_broadcast_everyone_ping", False) else None
 
 
-@bot.tree.command(name="kpwrite", description="Send a message to the general channel")
+@bot.tree.command(name="kpwrite", description="Send a message to this server's general channel")
+@app_commands.guild_only()
 @app_commands.describe(message="Message to send")
 @require_feature(FEATURE)
 async def kpwrite_command(interaction: discord.Interaction, message: str):
     if not is_admin_user(interaction.user):
         await interaction.response.send_message("❌ You are not authorized to use this command!", ephemeral=True)
         return
-    channel_id = CONFIG.get("write_command_channel_id", 0)
-    if not channel_id:
-        await interaction.response.send_message("❌ Write channel not configured!", ephemeral=True)
-        return
-    channel = bot.get_channel(channel_id)
+    channel = guild_channel(interaction.guild, "kpwrite")
     if channel:
         kwargs = {}
         allowed = _broadcast_allowed_mentions()
@@ -44,21 +42,18 @@ async def kpwrite_command(interaction: discord.Interaction, message: str):
         await channel.send(message, **kwargs)
         await interaction.response.send_message("✅ Message sent!", ephemeral=True)
     else:
-        await interaction.response.send_message("❌ Channel not found!", ephemeral=True)
+        await interaction.response.send_message("❌ No channel set up for this server. Use `/setchannel`.", ephemeral=True)
 
 
-@bot.tree.command(name="kpannounce", description="Send an announcement message")
+@bot.tree.command(name="kpannounce", description="Send an announcement to this server's general channel")
+@app_commands.guild_only()
 @app_commands.describe(message="Announcement message")
 @require_feature(FEATURE)
 async def kpannounce_command(interaction: discord.Interaction, message: str):
     if not is_admin_user(interaction.user):
         await interaction.response.send_message("❌ You are not authorized to use this command!", ephemeral=True)
         return
-    general_channel_id = CONFIG.get("general_channel_id", 0)
-    if not general_channel_id:
-        await interaction.response.send_message("❌ General channel not configured!", ephemeral=True)
-        return
-    channel = bot.get_channel(general_channel_id)
+    channel = guild_channel(interaction.guild, "general")
     if channel:
         embed = discord.Embed(title="📢 Announcement", description=message, color=discord.Color.blue())
         # Announcement text lives in an embed, which Discord never resolves
@@ -66,7 +61,7 @@ async def kpannounce_command(interaction: discord.Interaction, message: str):
         await channel.send(embed=embed)
         await interaction.response.send_message("✅ Announcement sent!", ephemeral=True)
     else:
-        await interaction.response.send_message("❌ Channel not found!", ephemeral=True)
+        await interaction.response.send_message("❌ No channel set up for this server. Use `/setchannel`.", ephemeral=True)
 
 
 @bot.tree.command(name="reload", description="Reload bot configuration (Admin only)")

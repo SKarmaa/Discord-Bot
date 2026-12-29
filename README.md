@@ -24,10 +24,6 @@ GEMINI_API_KEY=your_gemini_api_key
 # World Cup / EPL live match data (football-data.org — free tier, same key for both)
 FOOTBALL_DATA_API_KEY=your_footballdata_api_key
 
-# Arduino Uno + IR bridge (stb_ir_control) — only needed if you're using that
-# box/hardware. Check Device Manager > Ports (COM & LPT) for the right COM port.
-ARDUINO_IR_PORT=COM5
-
 # ADB control for an Android-TV set-top box, e.g. a Streamz/NetTV box with
 # Developer Options (stb_adb_control) — the box's IP on your wifi.
 STB_ADB_HOST=192.168.x.x
@@ -72,9 +68,10 @@ cogs/
   confession.py                  /confess
   giveaway.py                     /giveaway and friends
   admin_broadcast.py               /kpwrite, /kpannounce, /reload, .words, .reload-data
-  pc_control.py                     AutoHotkey bridge + NetTV/STB remote control (IR + ADB)
+  pc_control.py                     AutoHotkey bridge + NetTV/STB remote control (ADB)
   worldcup.py                        World Cup 2026 auto-stream scheduler + live scores (browser/screen-share setup)
   epl.py                              Premier League auto-stream scheduler + live scores (capture-card/webcam setup)
+  server_setup.py                     /setchannel, .streamserver, stream access check
   epl_stream_guard.py                 EPL stream watchdog (box/app/channel/VC/camera) + .chvote channel voting
 ```
 
@@ -98,10 +95,9 @@ Every major area can be switched off without touching code:
 | `pc_control` | **false** | AHK bridge / Discord join-mute-disconnect / Edge-browser commands (Windows-only, needs a local AHK script) |
 | `worldcup_tracker` | **false** | World Cup auto-stream scheduler + live scores — browser/screen-share setup (needs `FOOTBALL_DATA_API_KEY`) |
 | `epl_tracker` | **false** | Premier League auto-stream scheduler + live scores — capture-card/webcam setup (needs `FOOTBALL_DATA_API_KEY`) |
-| `epl_target_channel_id` | 0 | channel the EPL scheduler posts to; `0`/unset falls back to `target_channel_id` |
-| `stb_ir_control` | **false** | Arduino Uno + IR bridge for NetTV box power (`.stbon`/`.stboff`/`.stbtoggle`/`.stbtest`) |
-| `stb_adb_control` | **false** | ADB-over-wifi control for an Android-TV STB (`.stb*` ADB commands below) — preferred over IR when the box supports it |
-| `epl_control_stb_power` | **false** | if true, the EPL auto-scheduler's start/end sequences also power the STB on/off (ADB preferred over IR if both are enabled) |
+| `epl_target_channel_id` | 0 | channel the EPL scheduler posts to; `0`/unset uses `target_channel_id` if it's in the stream's server, otherwise that server's general channel |
+| `stb_adb_control` | **false** | ADB-over-wifi control for an Android-TV STB (`.stb*` ADB commands below) |
+| `epl_control_stb_power` | **false** | if true, the EPL auto-scheduler's start/end sequences also power the STB on/off (needs `stb_adb_control`) |
 | `welcome_messages` | true | posting a welcome message on member join |
 | `trigger_word_responses` | true | the 30%-chance witty-word replies |
 | `random_reactions` | true | the 1%-chance random emoji reactions |
@@ -116,21 +112,60 @@ Edit `features.json` and either restart the bot or run `/reload` /
 If a toggled-off command is used anyway, the bot replies with a short
 "this feature is currently turned off" message instead of silently failing.
 
+## Using the bot in several servers
+
+Replies always go to the channel where the command was used. Posts that aren't
+replies go to a channel in the server they came from: the one set with
+`/setchannel`, else the matching id in `bot_data.json` if it belongs to that
+server, else the server's general channel. Confessions need a channel with
+"confession" in its name or one set with `/setchannel`. Choices are saved in
+`guild_settings.json`.
+
+| Command | Who | Does |
+|---|---|---|
+| `/setchannel kind [channel] [off]` | server admins | Set, show or turn off `general`, `welcome`, `confession` or `kpwrite` posts in this server |
+| `.streamserver` | bot owner (`special_admin_id`) | Show which server has the stream |
+| `.streamserver <voice channel id> [#text]` | bot owner | Move the stream to that voice channel's server |
+
+**The stream lives in one server at a time**: the one that owns
+`epl_stream_voice_channel_id`. Stream and PC commands are refused in every
+other server, except for the bot owner. Score and schedule lookups
+(`.eplscore`, `.eplscores`, `.eplstatus`) work everywhere.
+
+To move it to another server:
+
+1. Invite the stream account there, with View Channel, Connect and Video.
+2. Run `.streamserver <voice channel id>` in the text channel that should get
+   the stream posts. (Or edit `epl_stream_voice_channel_id` and
+   `epl_target_channel_id` in `features.json`, then `/reload`.)
+3. On the stream PC, point Discord's Alt+J keybind at the new voice channel.
+   The bot only presses the key; Discord decides which channel it joins.
+
+## What survives a restart
+
+`bot_state.json` (plain text, written automatically) keeps AFK statuses,
+reminders, AI cooldowns, the EPL scheduler's memory (including whether a
+stream is running, `.epldisable` and `.eplpause`), live score messages, the box's current
+channel and `.eplguard off`. Giveaways are in `giveaways.json`.
+
+Not saved: the music queue, a channel vote in progress, the World Cup
+scheduler, deleted messages (`/snipe`) and confession authors (both private).
+
+Losing internet doesn't clear anything; only a restart does. To start fresh,
+stop the bot and delete `bot_state.json`.
+
 ## NetTV / set-top-box control (`cogs/pc_control.py`)
 
-Two independent ways to control the physical NetTV/Streamz box, plus the AHK
-bridge that drives Discord itself (join VC, camera, mute, disconnect). Pick
-whichever matches your box — **ADB is strictly better where available**
-(real distinct keyevents, no extra hardware, works over wifi), so use IR only
-on an older box with no Developer Options menu.
+ADB control of the physical NetTV/Streamz box over wifi, plus the AHK bridge
+that drives Discord itself (join VC, camera, mute, disconnect).
 
-### ADB control (`stb_adb_control`) — preferred
+### ADB control (`stb_adb_control`)
 
 One-time setup on the box: enable Developer Options (tap the build number
 ~7 times under Settings → Device Preferences → About) → enable USB/Network
 debugging. From any machine on the same wifi, `adb connect <box-ip>:5555`
-once and accept the "Allow debugging?" prompt on the TV with the remote —
-after that it reconnects automatically. `adb` (Android platform-tools) must
+once, tick **Always allow from this computer** on the "Allow debugging?"
+prompt on the TV and press OK — after that it reconnects automatically. `adb` (Android platform-tools) must
 be installed and on **PATH** on the machine actually running the bot (it
 shells out to the real `adb.exe`/`adb` binary) — see "Installing adb" below
 if you hit `'adb' is not recognized`.
@@ -163,6 +198,15 @@ Both reply once at the start ("Running full start/end sequence…") and once
 at the end ("done!") rather than narrating every step — a step's failure is
 still called out individually if one happens.
 
+#### `device unauthorized`
+
+The box is reachable but no longer trusts this PC's key. Turn the TV on, run
+`.stbconnect`, and accept the popup with **Always allow from this computer**
+ticked. If no popup appears, use Developer Options → "Revoke USB debugging
+authorizations", turn debugging off and on, and run `.stbconnect` again. The
+key belongs to the Windows account running the bot
+(`%USERPROFILE%\.android\adbkey`), so a different account needs its own approval.
+
 #### Installing `adb` (if you get `'adb' is not recognized`)
 
 1. Download "SDK Platform-Tools for Windows" from
@@ -175,20 +219,6 @@ still called out individually if one happens.
 4. Open a **new** terminal (PATH changes don't apply to already-open ones)
    and confirm with `adb version`.
 5. Restart the bot so it picks up the same PATH.
-
-### IR control (`stb_ir_control`) — fallback for boxes with no Developer Options
-
-An Arduino Uno + IR transmitter/receiver module, flashed with
-`ir_bridge.ino`, talks to the bot over USB serial (`ARDUINO_IR_PORT`,
-115200 baud). `ir_capture.ino` is a one-time-use sketch to learn your
-remote's IR codes — flash it, capture the codes, paste them into
-`ir_bridge.ino`, then flash that permanently.
-
-| Command | Does |
-|---|---|
-| `.stbtest` | Diagnose the Arduino serial connection (`PING`) |
-| `.stbon` / `.stboff` | Power on/off (falls back to `.stbtoggle` if no dedicated code is configured) |
-| `.stbtoggle` | Toggle power directly |
 
 ### AHK bridge (`pc_control`) — Discord-side control
 
@@ -214,8 +244,7 @@ a browser (Edge + watchdgo.com) for screen-share; `epl.py` instead assumes a
 USB capture card that Discord sees as a webcam, so its sequence is just
 "power → channel → join → camera on" / "sleep → disconnect" (via the ADB
 full sequences above when `epl_control_stb_power` + `stb_adb_control` are
-both on, otherwise falls back to the plain join/camera AHK commands, with
-IR power if `stb_ir_control` is on instead).
+both on, otherwise falls back to the plain join/camera AHK commands).
 
 **Polling, not push** — football-data.org has no webhooks. The scheduler
 loop checks every **30 seconds**, but the underlying match-list fetch is
@@ -237,6 +266,12 @@ EPL commands: `.eplenable` / `.epldisable` / `.eplstatus` / `.epltest` /
 `.eplreset` / `.eplscores` / `.eplscore [team]` / `.eplgo` (manual start) /
 `.eplend` (manual end, force-clears the active-match tracking too).
 
+`.eplpause <time>` (admins) shuts the stream down for a while: `30m`, `2h`,
+`1h30m`, or a bare number for minutes. Nothing auto-starts until the time is
+up; then, if a match is on, the stream starts again by itself. `.eplresume`
+or `.eplgo` ends the pause early. A pause survives a restart. Live scores keep
+posting. For no end time, use `.epldisable`.
+
 ### EPL stream guard + channel vote (`cogs/epl_stream_guard.py`, `epl_stream_guard`)
 
 While the EPL stream is live, a watchdog checks every
@@ -256,7 +291,7 @@ It waits 240 s after a stream start before acting, so it never fights the start 
 
 | Command | Who | Does |
 |---|---|---|
-| `.chvote` / `.chvote 1` / `.chvote 2` | anyone in the stream VC | Vote to switch between Star Sports Select HD 1 (504) and HD 2 (505). Passes when a strict majority of the people in the VC (excluding the stream account and bots; the requester counts as ✅) react ✅. Fails on timeout (`epl_channel_vote_seconds`, 120 s) or when a majority can no longer be reached. |
+| `.chvote` / `.chvote 1` / `.chvote 2` | anyone in the stream VC, or an admin from anywhere | Vote to switch between Star Sports Select HD 1 (504) and HD 2 (505). Passes when a strict majority of the people in the VC (excluding the stream account and bots; the requester counts as ✅) react ✅. Admins outside the VC can start a vote and react too; each one who does is added to the voter count. Fails on timeout (`epl_channel_vote_seconds`, 120 s) or when a majority can no longer be reached. |
 | `.chcurrent` | anyone | Which channel the stream is on |
 | `.eplguard [status\|fix\|on\|off]` | admins | Show the live check results / force a repair pass now / pause the watchdog |
 | `.stbfocus [save]` | admins | Show the box's foreground app / save it as the Live TV app |
@@ -411,7 +446,8 @@ ads only exist inside YouTube's own player.
 | `.volume [0-150]` / `.vol` | Show or set the volume |
 | `.ytupdate` | Admins: update yt-dlp to the latest nightly, then restart the bot |
 
-You must be in the bot's voice channel to control playback. The bot leaves on
+You must be in the bot's voice channel to control playback; admins can do it
+from anywhere (`.play` from outside queues into the channel the bot is in). The bot leaves on
 its own after `music_idle_timeout_minutes` with nothing queued, or
 `music_alone_timeout_seconds` after everyone else leaves.
 
@@ -440,9 +476,9 @@ main account, and never commit the cookies file (it's in `.gitignore`).
 
 ## Notes / things worth knowing
 
-- **`pc_control`, `worldcup_tracker`, `epl_tracker`, `stb_ir_control`, and
+- **`pc_control`, `worldcup_tracker`, `epl_tracker`, and
   `stb_adb_control` all default to `false`.** They're Windows-only / require
-  locally-running AutoHotkey + (for STB control) either an Arduino+IR rig or
+  locally-running AutoHotkey + (for STB control)
   `adb` on PATH, plus an external API key for the match trackers. The bot
   runs fine on Linux/Mac with these off — previously the whole bot would
   crash on non-Windows hosts because of an unconditional `ctypes.windll`
